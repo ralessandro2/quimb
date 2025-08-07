@@ -48,17 +48,36 @@ _OPCOMPLEX = {
 
 @functools.lru_cache(maxsize=None)
 def get_mat(op, dtype=None):
+    
+    mapping = _OPMAP[op]
+
+    # Determine matrix dimension
+    dim = max(
+        max(i, j)
+        for j, targets in mapping.items()
+        for i, _ in (targets if isinstance(targets, list) else [targets])
+    ) + 1
+
     if dtype is None:
         if any(
-            isinstance(coeff, complex) for _, (_, coeff) in _OPMAP[op].items()
+            isinstance(coeff, complex) 
+            for targets in mapping.values() 
+            for _, coeff in (targets if isinstance(targets, list) else [targets])
         ):
             dtype = np.complex128
         else:
             dtype = np.float64
 
-    a = np.zeros((2, 2), dtype=dtype)
-    for j, (i, xij) in _OPMAP[op].items():
-        a[i, j] = xij
+    a = np.zeros((dim, dim), dtype=dtype)
+
+    for j, targets in mapping.items():
+        if isinstance(targets, list):
+            for i, xij in targets:
+                a[i, j] = xij
+        else:
+            i, xij = targets
+            a[i, j] = xij
+
     # make immutable since caching
     a.flags.writeable = False
     return a
@@ -472,15 +491,27 @@ def build_coupling_numba(term_store, site_to_reg, dtype=None):
 
             # populate just the term/reg/bit maps we need
             size_t = 0
-            for xi, (xj, cij) in _OPMAP[op].items():
-                if first_reg:
-                    # absorb overall coefficient into first coupling
-                    cij = coeff * cij
+            mapping = _OPMAP[op]
+            for xi, targets in mapping.items():
+                if isinstance(targets, list):
+                    for xj, cij in targets:
+                        if first_reg:
+                            # absorb overall coefficient into first coupling
+                            cij = coeff * cij
 
-                xis.append(xi)
-                xjs.append(xj)
-                cijs.append(cij)
-                size_t += 1
+                        xis.append(xi)
+                        xjs.append(xj)
+                        cijs.append(cij)
+                        size_t += 1
+                
+                else:
+                    xj, cij = targets
+                    if first_reg:
+                        cij = coeff * cij
+                    xis.append(xi)
+                    xjs.append(xj)
+                    cijs.append(cij)
+                    size_t += 1
 
             sizes_op.append(size_t)
             size += 1
@@ -656,6 +687,41 @@ class SparseOperatorBuilder:
             )
         return iscomplex
 
+    def custom_op(self, label, matrix, force=False):
+        """Define a custom operator.
+
+        Parameters
+        ----------
+        label : str
+            Label for the operator.
+        matrix : np.ndarray
+            Operator matrix (must be square).
+        force : bool, optional
+            Whether to overwrite an existing operator label.
+
+        """
+
+        if label in _OPMAP and not force:
+            raise ValueError(f"Operator label '{label}' already exists. Use force=True to overwrite.")
+        if not isinstance(matrix, np.ndarray):
+            raise TypeError("Operator must be a NumPy array.")
+        if matrix.shape[0] != matrix.shape[1]:
+            raise ValueError("Operator must be square.")
+
+        dim = matrix.shape[0]
+        new_opmap = {}
+        for i in range(dim):
+            for j in range(dim):
+                val = matrix[i, j]
+                if abs(val) > 1e-14:
+                    new_opmap.setdefault(i, []).append((j, val))
+        _OPMAP[label] = new_opmap
+
+        if any(isinstance(val, complex) for val in matrix.flatten()):
+            _OPCOMPLEX.add(label)
+        else:
+            _OPCOMPLEX.discard(label)
+
     def add_term(self, *coeff_ops, atol=1e-12):
         """Add a term to the operator.
 
@@ -788,10 +854,18 @@ class SparseOperatorBuilder:
     def show(self, filler="."):
         """Print an ascii representation of the terms in this operator."""
         print(self)
-        for _, (term, coeff) in enumerate(self._get_terms_final().items()):
-            s = [f"{filler} "] * self.nsites
+        terms = self._get_terms_final()
+
+        # Compute maximum operator label length
+        max_op_len = max(
+            (len(op) for term in terms for op, _ in term),
+            default=1
+        )
+
+        for _, (term, coeff) in enumerate(terms.items()):
+            s = [f"{filler:<{max_op_len}}" for _ in range(self.nsites)]
             for op, site in term:
-                s[self.site_to_reg(site)] = f"{op:<2}"
+                s[self.site_to_reg(site)] = f"{op:<{max_op_len}}"
             print("".join(s), f"{coeff:+}")
 
     def get_dtype(self, dtype=None):
@@ -1482,6 +1556,53 @@ class SparseOperatorBuilder:
         plt.show()
         plt.close(fig)
 
+    @staticmethod
+    def sparse_dict_to_dense(op_dict):
+        """
+        Convert a dictionary {(row, col): value} to a dense matrix.
+
+        Parameters
+        ----------
+        op_dict : list of tuples
+            Each tuple is (index, value) representing an operator matrix's
+            nonzero entries in a single row (or column). 
+            Assumed to represent a diagonal or single-row sparse operator.
+
+        Returns
+        -------
+        op_dict : dict
+            Keys are (row, col) tuples, values are matrix elements.
+        """
+        import numpy as np
+
+        # Find maximum row and column index
+        max_i = max(i for (i, _) in op_dict)
+        max_j = max(j for (_, j) in op_dict)
+        d = max(max_i, max_j) + 1  # ensure square matrix
+        
+        # Check if any value is complex
+        contains_complex = any(isinstance(val, complex) or np.iscomplexobj(val) for val in op_dict.values())
+        dtype = np.complex128 if contains_complex else np.float64
+
+        mat = np.zeros((d, d), dtype=dtype)
+
+        for (i, j), val in op_dict.items():
+            mat[i, j] = val
+
+        return mat
+
+    @staticmethod
+    def normalize_opmap_entry(op_entry):
+        """Ensure op_entry is a dict[row] -> list[(col, val)]"""
+        normalized = {}
+        for i, val in op_entry.items():
+            # If the value is a tuple (j, val), wrap it in a list
+            if isinstance(val, tuple):
+                normalized[i] = [val]
+            else:
+                normalized[i] = val
+        return normalized
+
     def build_mpo(self, method="greedy", dtype=None, **mpo_opts):
         """Build a matrix product operator (MPO) representation of this
         operator.
@@ -1511,17 +1632,44 @@ class SparseOperatorBuilder:
         dtype = self.get_dtype(dtype)
 
         if self.nsites == 1:
-            # single site operator, just sum them
-            Wt0 = self.build_dense(dtype=dtype)
-            return qtn.MatrixProductOperator([Wt0], **mpo_opts)
+            key, coeff = next(iter(self._terms.items()))  # key can be empty tuple ()
+            ops = key  # just use key directly, it's a tuple (possibly empty)
+
+            if len(ops) == 0:
+                # Handle scalar identity: treat as 1.0 * identity matrix
+                mat = coeff * np.eye(2, dtype=dtype)
+                return qtn.MatrixProductOperator.from_dense(mat, dims=2)
+
+            if len(ops) == 1:
+                op_name, site = ops[0]
+                mat_like = _OPMAP[op_name]
+                mat_like = self.normalize_opmap_entry(mat_like)
+
+                # Convert row-based dict to {(i, j): val} format
+                sparse_dict = {(i, j): val for i, row in mat_like.items() for j, val in row}
+
+                mat = self.sparse_dict_to_dense(sparse_dict)
+                d = mat.shape[0]
+
+                if d > 2:
+                    mat = coeff * mat
+                    return qtn.MatrixProductOperator.from_dense(mat, dims=d)
+
+                else:
+                    Wt0 = self.build_dense(dtype=dtype)
+                    return qtn.MatrixProductOperator([Wt0], **mpo_opts)
 
         if method == "greedy":
             G = self.build_state_machine_greedy()
         else:
             raise ValueError(f"Unknown method {method}.")
 
+        # Determine physical dimension from one of the ops
+        sample_op = next(iter(self._get_terms_final().keys()))[0][0]
+        phys_dim = get_mat(sample_op).shape[0]
+
         Wts = [
-            np.zeros((dl, dr, 2, 2), dtype=dtype)
+            np.zeros((dl, dr, phys_dim, phys_dim), dtype=dtype)
             for dl, dr in qu.utils.pairwise(G.graph["num_rails"])
         ]
 
@@ -1560,7 +1708,16 @@ class SparseOperatorBuilder:
 
         A = None
 
-        dims = [2] * self.nsites
+        # --- Determine per-site dimensions dynamically ---
+        dims = [None] * self.nsites
+        for ops, _ in self._get_terms_final().items():
+            for op, reg in ops:
+                mat = get_mat(op)
+                dims[reg] = mat.shape[0]
+
+        # Fill any undefined dims with default (e.g., 2)
+        dims = [d if d is not None else 2 for d in dims]
+
         for ops, coeff in self._get_terms_final().items():
             if not ops:
                 ops = [("I", 0)]
@@ -1578,4 +1735,4 @@ class SparseOperatorBuilder:
             else:
                 A = A + Aterm
 
-        return A
+        return AA
